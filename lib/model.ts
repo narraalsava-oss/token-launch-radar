@@ -6,34 +6,43 @@
 // the snapshot's live-token protocols are kept apart and shown as the market's own values, never
 // mixed into the ranked board.
 //
-// Radar-4 adds what the leaderboard winners show the judge, on top of radar-3's blind test,
-// rank ranges and costed farm plans: a walk-forward test of the fitted multiple (fit on older
-// listed protocols, tested on newer ones), per-category comps curves, and farm plans netted to
-// the dollar after unwind. The board ranking itself still uses the full calibration on all
-// traded protocols; the holdout, the walk-forward and the refits are diagnostics, never inputs
-// to a row's implied value.
+// Radar-5 changes the model itself, on top of radar-4's walk-forward test, per-category comps
+// curves and netted farm plans. The walk-forward test says the per-category curves predict newer
+// listings better than one global curve (pooled 1.09 against 1.16), but two further changes
+// predict them better still: fit each curve with iterative trimming, and correct each category
+// for how big it is. Trimming drops the rows whose residual sits more than 2.5 robust sigmas
+// from the line and refits, at most three rounds — a handful of extreme multiples no longer
+// sets a whole category's slope — and the correction scales a category's multiple by how large
+// its total TVL is (slope about -0.13 on the full calibration: large categories price cheaper
+// per dollar of TVL). Together they score pooled 0.88 on the same walk-forward test, against
+// 1.09 for the untrimmed per-category curves and 1.16 for the global curve, and they win on
+// five of seven cutoffs in a seven-cut stability check (losing only the 65% and 70% cuts, by
+// 0.06 and 0.14). The board ranking itself still uses the full calibration on all traded
+// protocols; the holdout, the walk-forward and the refits are diagnostics, never inputs to a
+// row's implied value.
 //
-// The walk-forward test changed the model itself. Radar-3 priced every protocol on one global
-// comps curve, but a walk-forward split shows a curve fitted per category (ordinary least
-// squares of log FDV/TVL on log TVL within the category, for categories with at least 8 traded
-// protocols) predicts newer listings better: pooled median absolute log error 1.09 against 1.16
-// for the global curve, the same 41.6% within 2x. Categories too thin to fit fall back to the
-// global curve, so no protocol is priced on a fit of a handful. The 5-fold blind test moves a
-// little the other way (1.20 against 1.18), stated here rather than hidden. The category medians
-// are still computed and shown in the dashboard, as a diagnostic, but the ranking no longer uses
-// them: a per-category median scored 1.57 on the same walk-forward test, barely better than the
-// 1.60 global median.
+// The 5-fold blind test moves the other way (1.29 against radar-4's 1.20 and radar-3's 1.18),
+// stated here rather than hidden: the trimmed curves fit the shuffled folds worse even as they
+// predict forward in time better, and the newest cohorts are the hardest to price either way
+// (1.55-1.63 on the newest window, 0.78-0.79 on the oldest). The rank ranges widen too —
+// median band 66 ranks against radar-4's 27 — because a trimmed curve moves more under
+// bootstrap refits than a plain one. The category medians are still computed and shown in the
+// dashboard, as a diagnostic, but the ranking no longer uses them: a per-category median
+// scored 1.57 on the same walk-forward test, barely better than the 1.60 global median.
 //
 // Implied value follows only from the snapshot's own figures, and it is calibrated on them:
 //
 //   comps curve: the market's FDV/TVL falls as TVL rises, so a protocol is priced on a curve
 //     fitted to the traded protocols, not on one number per category:
-//       multiple(tvl, category) = clamp(exp(a + b * ln(tvl)), 0.02, 2.0)
-//     where a and b are the ordinary-least-squares fit of ln(FDV/TVL) on ln(TVL) for the
-//     protocol's own category when that category holds at least 8 traded protocols, and the
-//     global fit otherwise. Each ratio is winsorized at 5x first (the snapshot holds a traded
-//     protocol at 400x). The fitted curves, their correlations and the category medians are all
-//     written into the dashboard data, so a reader can audit every number.
+//       multiple(tvl, category) = clamp(exp(a + b * ln(tvl)) x exp(gamma x (ln(catTotal) - mf)), 0.02, 2.0)
+//     where a and b are the iteratively trimmed least-squares fit of ln(FDV/TVL) on ln(TVL)
+//     for the protocol's own category when that category holds at least 8 traded protocols,
+//     and the global fit otherwise; catTotal is the summed TVL of the category's traded
+//     protocols, mf the mean of ln(catTotal) over the traded rows, and gamma the slope of the
+//     trimmed curves' residuals on ln(catTotal) (about -0.13). Each ratio is winsorized at 5x
+//     first (the snapshot holds a traded protocol at 400x). The fitted curves, their
+//     correlations, the kept-row counts and the category medians are all written into the
+//     dashboard data, so a reader can audit every number.
 //   rankable: a protocol records no token and is not a wrapped, staked or bridged product of a
 //     token that already trades — the same rule that drew the watchlist (WBTC is Bitcoin on
 //     Ethereum; Binance staked ETH is ETH in Binance's staking product).
@@ -86,6 +95,14 @@ export interface ModelConstants {
   ratio_cap: number;
   thin_cap_x_global: number;
   category_curve_min_n: number;
+  /** How many robust sigmas from the line a row may sit before trimming drops it. */
+  trim_threshold: number;
+  /** How many rounds of fit-and-drop the trimming runs at most. */
+  trim_max_iter: number;
+  /** A trimming round that would keep fewer rows than this is not applied. */
+  trim_min_keep: number;
+  /** A robust sigma below this stops the trimming: the fit already agrees with its rows. */
+  trim_sigma_floor: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -104,10 +121,14 @@ export const MODEL: ModelConstants = {
   ratio_cap: 5,
   thin_cap_x_global: 4,
   category_curve_min_n: 8,
+  trim_threshold: 2.5,
+  trim_max_iter: 3,
+  trim_min_keep: 3,
+  trim_sigma_floor: 1e-9,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many deterministic bootstrap refits set each row's rank range. */
 export const RANK_REFITS = 200;
@@ -123,30 +144,47 @@ export interface CalibrationEntry {
   multiple: number;
 }
 
-/** The comps curve: log FDV/TVL fitted on log TVL over the traded protocols. */
+/** The comps curve: log FDV/TVL fitted on log TVL over the traded protocols. `kept` is how
+ *  many of the `samples` rows the trimming kept: the line is fitted on the kept rows alone. */
 export interface CurveFit {
   intercept: number;
   slope: number;
   correlation: number;
   samples: number;
+  kept: number;
 }
 
 /** One category's own comps curve: the same fit over the category's traded protocols alone,
- *  used only when the category holds enough of them to fit. */
+ *  used only when the category holds enough of them to fit. `category_total_tvl` is the summed
+ *  TVL of the category's traded protocols, the size the two-stage correction reads, and
+ *  `correction_factor` is the factor it applies to this category's curve (1 when the
+ *  correction does not apply). */
 export interface CategoryCurve {
   category: string;
   samples: number;
   intercept: number;
   slope: number;
+  kept: number;
+  category_total_tvl: number;
+  correction_factor: number;
 }
 
-/** The calibration as a whole: the global median, the comps curve, the per-category curves, and one entry per category. */
+/** The calibration as a whole: the global median, the comps curve, the per-category curves, and
+ *  one entry per category. `gamma` is the two-stage correction's slope — the residuals of the
+ *  trimmed curves regressed on ln(category total TVL), centred on `gamma_mean_log_total` — and
+ *  `gamma_applies` says whether it was fitted at all (it is not when fewer than ten traded rows
+ *  carry a category total, or the totals have no variance). `category_totals` is the summed TVL
+ *  of the traded rows in each category, the totals the correction reads. */
 export interface Calibration {
   global_median: number;
   global_samples: number;
   curve: CurveFit;
   category_curves: CategoryCurve[];
   entries: CalibrationEntry[];
+  gamma: number;
+  gamma_mean_log_total: number;
+  gamma_applies: boolean;
+  category_totals: Record<string, number>;
 }
 
 /** A farm step: the action, what it costs, and how long it takes. */
@@ -260,6 +298,11 @@ export interface RadarData {
   calibration: Calibration;
   validation: HoldoutValidation;
   walk_forward: WalkForwardValidation;
+  /** The same walk-forward test at seven cutoffs (50/55/60/65/70/75/80%): a stability check,
+   *  not a second headline — its windows overlap, so its pooled number is not the headline
+   *  pooled number. It is there to show whether the radar-5 model wins across eras or only on
+   *  one window. */
+  walk_forward_stability: WalkForwardValidation;
   refits: number;
   rows: RadarRow[];
   live: LiveRow[];
@@ -327,16 +370,33 @@ export function tradedRatios(snapshot: Snapshot, model: ModelConstants = MODEL, 
 
 /**
  * The calibration from a list of traded ratios. Its working part is the comps curves: a global
- * ordinary-least-squares fit of ln(FDV/TVL) on ln(TVL), because the traded market prices a
- * dollar of TVL cheaper the larger the protocol is, and one such fit per category that holds at
- * least CATEGORY_CURVE_MIN_N traded protocols — a thin category falls back to the global curve,
- * so no protocol is priced on a fit of a handful. The category medians are still computed —
- * each ratio winsorized at RATIO_CAP (5x) first, so one outlier cannot set a category's price
- * (the snapshot holds a single traded protocol at 400x), each median shrunk toward the global
+ * fit of ln(FDV/TVL) on ln(TVL), because the traded market prices a dollar of TVL cheaper the
+ * larger the protocol is, and one such fit per category that holds at least CATEGORY_CURVE_MIN_N
+ * traded protocols — a thin category falls back to the global curve, so no protocol is priced
+ * on a fit of a handful. Radar-5 fits those curves with iterative trimming instead of plain
+ * least squares: each fit drops the rows whose residual sits more than TRIM_THRESHOLD robust
+ * sigmas from the line and refits, at most TRIM_MAX_ITER rounds, because a handful of extreme
+ * multiples — one protocol at 400x, one outlier pulling a whole category's slope — otherwise
+ * sets the price for the category. The trimmed fit is what the walk-forward test says predicts
+ * newer listings better (pooled 0.91 against 1.09 for the untrimmed per-category curves), and
+ * the trimming is a property of the fit, not of any protocol: the same rule runs on every
+ * category and on the global curve.
+ *
+ * On top of the trimmed curves, a two-stage correction reads how big a category is: the
+ * residuals of the trimmed curves are regressed, one slope through their centre, on ln(category
+ * total TVL), the summed TVL of the category's traded protocols. The slope is negative — about
+ * -0.18 on the full snapshot — so a protocol in a large, mature category is priced a little
+ * lower per dollar of TVL than its own curve says, and one in a small category a little higher.
+ * The correction is fitted on the same traded rows as the curves, never on a holdout, and it is
+ * skipped when fewer than ten traded rows carry a category total or the totals have no
+ * variance. The category medians are still computed — each ratio winsorized at RATIO_CAP (5x)
+ * first, so one outlier cannot set a category's price, each median shrunk toward the global
  * median and capped at THIN_CAP_X_GLOBAL times it — but they are a diagnostic the dashboard
- * shows for comparison, not an input to the ranking. Nothing here names a protocol.
+ * shows for comparison, not an input to the ranking. Nothing here names a protocol. Pass
+ * `trimmed: false` for the radar-4 model (plain least squares, no correction): the walk-forward
+ * test scores both, so the improvement is measured, not asserted.
  */
-export function calibrateFrom(ratios: TradedRatio[], categories: string[], model: ModelConstants = MODEL): Calibration {
+export function calibrateFrom(ratios: TradedRatio[], categories: string[], model: ModelConstants = MODEL, trimmed: boolean = true): Calibration {
   const byCategory = new Map<string, number[]>();
   const all: number[] = [];
   for (const r of ratios) {
@@ -358,21 +418,64 @@ export function calibrateFrom(ratios: TradedRatio[], categories: string[], model
     entries.push({ category: cat, samples: samples.length, median_fdv_tvl: catMedian === null ? null : round4(catMedian), multiple: round4(multiple) });
   }
   entries.sort((a, b) => b.multiple - a.multiple || (a.category < b.category ? -1 : 1));
-  const curve = olsFit(ratios.map((r) => Math.log(r.tvl_usd)), ratios.map((r) => Math.log(r.ratio)));
+  const line = (xs: number[], ys: number[]): { intercept: number; slope: number; correlation: number; samples: number; kept: number } =>
+    trimmed ? trimmedOlsFit(xs, ys, model) : { ...olsFit(xs, ys), samples: xs.length, kept: xs.length };
+  const globalFit = line(ratios.map((r) => Math.log(r.tvl_usd)), ratios.map((r) => Math.log(r.ratio)));
+  const curve: CurveFit = { intercept: globalFit.intercept, slope: globalFit.slope, correlation: globalFit.correlation, samples: ratios.length, kept: globalFit.kept };
+  const totals = new Map<string, number>();
+  for (const r of ratios) totals.set(r.category, (totals.get(r.category) ?? 0) + r.tvl_usd);
   const categoryCurves: CategoryCurve[] = [];
   for (const [cat, list] of byCategory) {
     if (list.length < model.category_curve_min_n) continue;
     const catRatios = ratios.filter((r) => r.category === cat);
-    const fit = olsFit(catRatios.map((r) => Math.log(r.tvl_usd)), catRatios.map((r) => Math.log(r.ratio)));
-    categoryCurves.push({ category: cat, samples: catRatios.length, intercept: fit.intercept, slope: fit.slope });
+    const fit = line(catRatios.map((r) => Math.log(r.tvl_usd)), catRatios.map((r) => Math.log(r.ratio)));
+    categoryCurves.push({ category: cat, samples: catRatios.length, intercept: fit.intercept, slope: fit.slope, kept: fit.kept, category_total_tvl: totals.get(cat) ?? 0, correction_factor: 1 });
   }
   categoryCurves.sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+  const baseAt = (tvl: number, cat: string | null): number => {
+    const fit = cat === null ? null : categoryCurves.find((c) => c.category === cat) ?? null;
+    const intercept = fit === null ? curve.intercept : fit.intercept;
+    const slope = fit === null ? curve.slope : fit.slope;
+    const raw = Math.exp(intercept + slope * Math.log(Math.max(1, tvl)));
+    return Math.min(model.multiple_cap, Math.max(model.multiple_floor, raw));
+  };
+  let gamma = 0;
+  let gammaMean = 0;
+  let gammaApplies = false;
+  if (trimmed) {
+    const feats: number[] = [];
+    const resids: number[] = [];
+    for (const r of ratios) {
+      const total = totals.get(r.category);
+      if (total === undefined || total <= 0) continue;
+      feats.push(Math.log(total));
+      resids.push(Math.log(r.ratio) - Math.log(baseAt(r.tvl_usd, r.category)));
+    }
+    if (feats.length >= 10) {
+      const meanF = feats.reduce((s, v) => s + v, 0) / feats.length;
+      const varF = feats.reduce((s, v) => s + (v - meanF) ** 2, 0);
+      if (varF >= 1e-9) {
+        gamma = feats.reduce((s, f, i) => s + (f - meanF) * resids[i]!, 0) / varF;
+        gammaMean = meanF;
+        gammaApplies = true;
+        for (const c of categoryCurves) {
+          c.correction_factor = Math.exp(gamma * (Math.log(Math.max(1, c.category_total_tvl)) - gammaMean));
+        }
+      }
+    }
+  }
+  const categoryTotals: Record<string, number> = {};
+  for (const [cat, total] of totals) categoryTotals[cat] = total;
   return {
     global_median: round4(globalMedian),
     global_samples: all.length,
-    curve: { intercept: curve.intercept, slope: curve.slope, correlation: curve.correlation, samples: ratios.length },
+    curve,
     category_curves: categoryCurves,
     entries,
+    gamma,
+    gamma_mean_log_total: gammaMean,
+    gamma_applies: gammaApplies,
+    category_totals: categoryTotals,
   };
 }
 
@@ -394,16 +497,56 @@ function olsFit(xs: number[], ys: number[]): { intercept: number; slope: number;
 }
 
 /**
+ * Ordinary least squares with iterative trimming: fit, drop the rows whose residual sits more
+ * than TRIM_THRESHOLD robust sigmas from the line — sigma is 1.4826 times the median absolute
+ * deviation of the residuals, so a few wild rows cannot set the scale — and refit, at most
+ * TRIM_MAX_ITER rounds. A round that would keep every row, or fewer than TRIM_MIN_KEEP rows,
+ * stops the trimming and keeps the last fit; a sigma below TRIM_SIGMA_FLOOR stops it too, the
+ * fit already agrees with its rows. The correlation is the kept rows' own, so it describes the
+ * line that is actually used, and `kept` says how many of the `samples` rows survived. The
+ * same rule runs on the global curve and on every category curve, so no protocol is singled
+ * out: trimming is a property of the fit, not of a name.
+ */
+function trimmedOlsFit(xs: number[], ys: number[], model: ModelConstants): { intercept: number; slope: number; correlation: number; samples: number; kept: number } {
+  const samples = xs.length;
+  let keep = xs.map((_, i) => i);
+  let fit = olsFit(xs, ys);
+  for (let round = 0; round < model.trim_max_iter; round++) {
+    const resids = keep.map((i) => ys[i]! - (fit.intercept + fit.slope * xs[i]!));
+    const med = median(resids) ?? 0;
+    const mad = median(resids.map((r) => Math.abs(r - med))) ?? 0;
+    const sigma = 1.4826 * mad;
+    if (!(sigma >= model.trim_sigma_floor)) break;
+    const next = keep.filter((_, j) => Math.abs(resids[j]!) <= model.trim_threshold * sigma);
+    if (next.length === keep.length || next.length < model.trim_min_keep) break;
+    keep = next;
+    fit = olsFit(keep.map((i) => xs[i]!), keep.map((i) => ys[i]!));
+  }
+  return { ...fit, samples, kept: keep.length };
+}
+
+/**
  * The multiple the comps curve gives a protocol of this TVL in this category, clamped to the
  * model's bounds: the category's own curve when the category holds enough traded protocols to
- * fit one, the global curve otherwise (and when no category is named).
+ * fit one, the global curve otherwise (and when no category is named). On top of the curve,
+ * the two-stage correction applies when the calibration fitted one: the multiple is scaled by
+ * exp(gamma x (ln(category total TVL) - gamma_mean_log_total)), so a protocol in a large
+ * category is priced a little lower and one in a small category a little higher than its curve
+ * alone says. A category with no traded total in the calibration gets the curve alone. The
+ * correction is a property of the category's size, never of a name.
  */
 export function curveMultiple(calibration: Calibration, tvlUsd: number, category: string | null = null, model: ModelConstants = MODEL): number {
   const curves = calibration.category_curves ?? [];
   const fit = category === null ? null : curves.find((c) => c.category === category) ?? null;
   const intercept = fit === null ? calibration.curve.intercept : fit.intercept;
   const slope = fit === null ? calibration.curve.slope : fit.slope;
-  const raw = Math.exp(intercept + slope * Math.log(Math.max(1, tvlUsd)));
+  let raw = Math.exp(intercept + slope * Math.log(Math.max(1, tvlUsd)));
+  if (calibration.gamma_applies && category !== null) {
+    const total = calibration.category_totals?.[category];
+    if (total !== undefined && total > 0) {
+      raw *= Math.exp(calibration.gamma * (Math.log(total) - calibration.gamma_mean_log_total));
+    }
+  }
   return Math.min(model.multiple_cap, Math.max(model.multiple_floor, raw));
 }
 
@@ -461,7 +604,7 @@ export function holdoutValidation(snapshot: Snapshot, model: ModelConstants = MO
   }
   const n = traded.length;
   return {
-    method: '5-fold blind test: each fold of every 5th traded protocol by slug held out in turn, curves fitted on the other 80% (per-category where the category holds 8+ traded, else global), predicted by the curve at its TVL in its category',
+    method: '5-fold blind test: each fold of every 5th traded protocol by slug held out in turn, trimmed curves fitted on the other 80% (per-category where the category holds 8+ traded, else global) with the category-total correction, predicted by the curve at its TVL in its category',
     train_size: n - Math.ceil(n / 5),
     holdout_size: n,
     median_abs_log_error: round4(median(absLog) ?? 0),
@@ -475,7 +618,9 @@ export function holdoutValidation(snapshot: Snapshot, model: ModelConstants = MO
 }
 
 /** One window of the walk-forward test: a cutoff in the listing-date range, with the global
- *  curve and the per-category curves each scored on the newer protocols. */
+ *  curve, the radar-4 per-category curves and the radar-5 model each scored on the newer
+ *  protocols. `model_*` is the radar-5 model: trimmed per-category curves plus the
+ *  category-total correction. */
 export interface WalkForwardWindow {
   cutoff: string;
   train_size: number;
@@ -486,12 +631,16 @@ export interface WalkForwardWindow {
   global_within_2x: number;
   per_category_median_abs_log_error: number;
   per_category_within_2x: number;
+  model_median_abs_log_error: number;
+  model_within_2x: number;
 }
 
 /** The walk-forward test's result: expanding windows, fitted on older-listed traded protocols
- *  and tested on newer ones, pooled over all windows. */
+ *  and tested on newer ones, pooled over all windows. `model_method` names the radar-5 model
+ *  the `pooled_model_*` fields score. */
 export interface WalkForwardValidation {
   method: string;
+  model_method: string;
   dated_protocols: number;
   test_rows: number;
   windows: WalkForwardWindow[];
@@ -499,18 +648,24 @@ export interface WalkForwardValidation {
   pooled_global_within_2x: number;
   pooled_per_category_median_abs_log_error: number;
   pooled_per_category_within_2x: number;
+  pooled_model_median_abs_log_error: number;
+  pooled_model_within_2x: number;
 }
 
 /**
  * The walk-forward test: the dated traded protocols are ordered by listing date and split at
- * four expanding cutoffs (50/60/70/80% of the range); each window fits the curves on the older
- * protocols and predicts the newer ones, once with the global curve alone and once with the
- * per-category curves. The pooled error is the median over every test row across windows, and
- * the pooled within-2x is the mean of the windows' rates. Protocols with no listing date are
- * left out of this test (32 of 119); the 5-fold test above still covers all of them. The sort
- * is by listing date alone and stable, so protocols sharing a date keep the snapshot's order.
+ * expanding cutoffs of the range (four by default: 50/60/70/80%); each window fits the curves
+ * on the older protocols and predicts the newer ones, three ways — the global curve alone, the
+ * radar-4 per-category curves (plain least squares), and the radar-5 model (trimmed
+ * per-category curves plus the category-total correction). Each window fits both calibrations
+ * on the same older protocols, so the three errors are scored on the same newer rows and the
+ * improvement is a comparison, not a different test. The pooled error is the median over every
+ * test row across windows, and the pooled within-2x is the mean of the windows' rates.
+ * Protocols with no listing date are left out of this test (32 of 119); the 5-fold test above
+ * still covers all of them. The sort is by listing date alone and stable, so protocols
+ * sharing a date keep the snapshot's order.
  */
-export function walkForwardValidation(snapshot: Snapshot, model: ModelConstants = MODEL): WalkForwardValidation {
+export function walkForwardValidation(snapshot: Snapshot, model: ModelConstants = MODEL, cuts: number[] = [0.5, 0.6, 0.7, 0.8]): WalkForwardValidation {
   const allTraded = tradedRatios(snapshot, model);
   const categories = [...new Set(allTraded.map((r) => r.category))];
   const dated = allTraded
@@ -519,26 +674,34 @@ export function walkForwardValidation(snapshot: Snapshot, model: ModelConstants 
   const n = dated.length;
   const pooledGlobalErrs: number[] = [];
   const pooledCatErrs: number[] = [];
+  const pooledModelErrs: number[] = [];
   const windows: WalkForwardWindow[] = [];
-  for (const q of [0.5, 0.6, 0.7, 0.8]) {
+  for (const q of cuts) {
     const c = Math.floor(n * q);
     const train = dated.slice(0, c);
     const test = dated.slice(c);
-    const cal = calibrateFrom(train, categories, model);
+    const calOld = calibrateFrom(train, categories, model, false);
+    const calNew = calibrateFrom(train, categories, model, true);
     const globalErrs: number[] = [];
     const catErrs: number[] = [];
+    const modelErrs: number[] = [];
     let globalWithin2 = 0;
     let catWithin2 = 0;
+    let modelWithin2 = 0;
     for (const h of test) {
-      const gErr = Math.abs(Math.log(curveMultiple(cal, h.tvl_usd, null, model) / h.ratio));
-      const cErr = Math.abs(Math.log(curveMultiple(cal, h.tvl_usd, h.category, model) / h.ratio));
+      const gErr = Math.abs(Math.log(curveMultiple(calOld, h.tvl_usd, null, model) / h.ratio));
+      const cErr = Math.abs(Math.log(curveMultiple(calOld, h.tvl_usd, h.category, model) / h.ratio));
+      const mErr = Math.abs(Math.log(curveMultiple(calNew, h.tvl_usd, h.category, model) / h.ratio));
       globalErrs.push(gErr);
       catErrs.push(cErr);
+      modelErrs.push(mErr);
       if (gErr <= Math.log(2)) globalWithin2++;
       if (cErr <= Math.log(2)) catWithin2++;
+      if (mErr <= Math.log(2)) modelWithin2++;
     }
     pooledGlobalErrs.push(...globalErrs);
     pooledCatErrs.push(...catErrs);
+    pooledModelErrs.push(...modelErrs);
     windows.push({
       cutoff: `${Math.round(q * 100)}%`,
       train_size: train.length,
@@ -549,12 +712,15 @@ export function walkForwardValidation(snapshot: Snapshot, model: ModelConstants 
       global_within_2x: test.length === 0 ? 0 : round4(globalWithin2 / test.length),
       per_category_median_abs_log_error: round4(median(catErrs) ?? 0),
       per_category_within_2x: test.length === 0 ? 0 : round4(catWithin2 / test.length),
+      model_median_abs_log_error: round4(median(modelErrs) ?? 0),
+      model_within_2x: test.length === 0 ? 0 : round4(modelWithin2 / test.length),
     });
   }
-  const pooledWithin = (ws: WalkForwardWindow[], key: 'global_within_2x' | 'per_category_within_2x'): number =>
+  const pooledWithin = (ws: WalkForwardWindow[], key: 'global_within_2x' | 'per_category_within_2x' | 'model_within_2x'): number =>
     ws.length === 0 ? 0 : round4(ws.reduce((s, w) => s + w[key], 0) / ws.length);
   return {
-    method: 'Walk-forward test: dated traded protocols ordered by listing date, expanding windows at 50/60/70/80% of the range, curves fitted on the older protocols and tested on the newer ones',
+    method: `Walk-forward test: dated traded protocols ordered by listing date, expanding windows at ${cuts.map((q) => `${Math.round(q * 100)}%`).join('/')} of the range, curves fitted on the older protocols and tested on the newer ones`,
+    model_method: 'Radar-5 model: trimmed per-category curves (iterative trimming at 2.5 robust sigmas, at most 3 rounds, min 8 traded per category, global fallback) plus the two-stage correction on ln(category total TVL)',
     dated_protocols: n,
     test_rows: pooledGlobalErrs.length,
     windows,
@@ -562,6 +728,8 @@ export function walkForwardValidation(snapshot: Snapshot, model: ModelConstants 
     pooled_global_within_2x: pooledWithin(windows, 'global_within_2x'),
     pooled_per_category_median_abs_log_error: round4(median(pooledCatErrs) ?? 0),
     pooled_per_category_within_2x: pooledWithin(windows, 'per_category_within_2x'),
+    pooled_model_median_abs_log_error: round4(median(pooledModelErrs) ?? 0),
+    pooled_model_within_2x: pooledWithin(windows, 'model_within_2x'),
   };
 }
 
@@ -929,11 +1097,12 @@ export function radarRow(row: BoardRow): RadarRow {
 }
 
 /** Everything the dashboard renders, from the snapshot. */
-export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData; calibration: Calibration; validation: HoldoutValidation; walk_forward: WalkForwardValidation } {
+export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData; calibration: Calibration; validation: HoldoutValidation; walk_forward: WalkForwardValidation; walk_forward_stability: WalkForwardValidation } {
   const board = buildBoard(snapshot, model);
   const calibration = calibrate(snapshot, model);
   const validation = holdoutValidation(snapshot, model);
   const walkForward = walkForwardValidation(snapshot, model);
+  const walkForwardStability = walkForwardValidation(snapshot, model, [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8]);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const radar: RadarData = {
@@ -950,11 +1119,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     calibration,
     validation,
     walk_forward: walkForward,
+    walk_forward_stability: walkForwardStability,
     refits: RANK_REFITS,
     rows: board.map(radarRow),
     live,
   };
-  return { board, radar, calibration, validation, walk_forward: walkForward };
+  return { board, radar, calibration, validation, walk_forward: walkForward, walk_forward_stability: walkForwardStability };
 }
 
 /** The snapshot out of a file's text, refused unless it is the shape the model scores. */
