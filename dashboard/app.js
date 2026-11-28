@@ -1,4 +1,4 @@
-// Token Radar, radar-4 dashboard. It reads window.RADAR (written beside dashboard/ by main.ts)
+// Token Radar, radar-5 dashboard. It reads window.RADAR (written beside dashboard/ by main.ts)
 // and renders the ranked board, a filterable table, a per-protocol detail dialog with the model's
 // own inputs, same-category comparables and the protocol's farm plan, plus the calibration the
 // model was fitted on. No network: every byte it shows is in data.js.
@@ -380,7 +380,7 @@
       el('div', { class: 'formula' },
         'implied = round( tvl_usd x ', el('b', { text: 'curveMultiple(tvl_usd, category)' }), ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') x (1 + 0.02 x min(chains - 1, 5)) )'
       ),
-      el('p', { text: 'The multiple is a comps curve fitted to the traded market, not a guess: the global curve is ln(FDV/TVL) = ' + curve.intercept.toFixed(2) + ' ' + (curve.slope >= 0 ? '+' : '-') + ' ' + Math.abs(curve.slope).toFixed(2) + ' x ln(TVL), fitted by ordinary least squares over ' + curve.samples + ' traded protocols (correlation ' + curve.correlation.toFixed(2) + '). Where a category holds at least ' + m.category_curve_min_n + ' traded protocols it gets its own curve, fitted the same way on its own protocols — ' + ((cal.category_curves || []).length) + ' categories qualify — and a thinner category falls back to the global curve. The market prices a dollar of TVL cheaper the larger the protocol is, so a protocol\u2019s multiple follows its own TVL and its category, clamped to x' + m.multiple_floor + '–x' + m.multiple_cap + '. Each ratio is winsorized at x' + m.ratio_cap + ' first — the snapshot holds one traded protocol at 400x. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days.' }),
+      el('p', { text: 'The multiple is a comps curve fitted to the traded market, not a guess: the global curve is ln(FDV/TVL) = ' + curve.intercept.toFixed(2) + ' ' + (curve.slope >= 0 ? '+' : '-') + ' ' + Math.abs(curve.slope).toFixed(2) + ' x ln(TVL), fitted by iteratively trimmed least squares over ' + curve.samples + ' traded protocols (' + (curve.kept === undefined ? curve.samples : curve.kept) + ' kept after trimming, correlation ' + curve.correlation.toFixed(2) + '). Trimming drops the rows whose residual sits more than ' + m.trim_threshold + ' robust sigmas from the line and refits, at most ' + m.trim_max_iter + ' rounds, so a handful of extreme multiples cannot set a whole category\u2019s slope. Where a category holds at least ' + m.category_curve_min_n + ' traded protocols it gets its own curve, fitted the same way on its own protocols — ' + ((cal.category_curves || []).length) + ' categories qualify — and a thinner category falls back to the global curve. On top of the curve, a correction reads how big the category is: the multiple is scaled by exp(' + (cal.gamma === undefined ? 0 : cal.gamma).toFixed(2) + ' x (ln(category total TVL) - ' + (cal.gamma_mean_log_total === undefined ? 0 : cal.gamma_mean_log_total).toFixed(2) + ')), so a protocol in a large, mature category is priced a little lower per dollar of TVL than its curve alone says. The market prices a dollar of TVL cheaper the larger the protocol is, so a protocol\u2019s multiple follows its own TVL and its category, clamped to x' + m.multiple_floor + '–x' + m.multiple_cap + '. Each ratio is winsorized at x' + m.ratio_cap + ' first — the snapshot holds one traded protocol at 400x. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days.' }),
       el('h2', { text: 'The curve at a glance' }),
       el('div', { class: 'table-wrap' },
         el('table', { class: 'calib' },
@@ -392,17 +392,20 @@
     var catCurves = cal.category_curves || [];
     if (catCurves.length > 0) {
       panel.appendChild(el('h2', { text: 'Per-category curves' }));
-      panel.appendChild(el('p', { text: 'One curve per category with at least ' + m.category_curve_min_n + ' traded protocols, each fitted by ordinary least squares on its own protocols. The multiple shown is what the category\u2019s curve gives at $100M TVL, against the global curve\u2019s x' + curveAt(1e8).toFixed(2) + ' at the same TVL. A category not listed here is priced on the global curve.' }));
+      panel.appendChild(el('p', { text: 'One curve per category with at least ' + m.category_curve_min_n + ' traded protocols, each fitted by iteratively trimmed least squares on its own protocols — the Kept column says how many of the Traded rows survived the trimming. The multiple shown is what the category\u2019s curve gives at $100M TVL after the category-total correction (the Correction column is the factor it applies), against the global curve\u2019s x' + curveAt(1e8).toFixed(2) + ' at the same TVL. A category not listed here is priced on the global curve.' }));
       panel.appendChild(el('div', { class: 'table-wrap' },
         el('table', { class: 'calib' },
-          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Traded' }), el('th', { scope: 'col', text: 'Intercept' }), el('th', { scope: 'col', text: 'Slope' }), el('th', { scope: 'col', text: 'Multiple at $100M' }))),
+          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Traded' }), el('th', { scope: 'col', text: 'Kept' }), el('th', { scope: 'col', text: 'Intercept' }), el('th', { scope: 'col', text: 'Slope' }), el('th', { scope: 'col', text: 'Correction' }), el('th', { scope: 'col', text: 'Multiple at $100M' }))),
           el('tbody', null, catCurves.map(function (c) {
+            var factor = c.correction_factor === undefined ? 1 : c.correction_factor;
             return el('tr', null,
               el('td', { text: c.category }),
               el('td', { class: 'num', text: String(c.samples) }),
+              el('td', { class: 'num', text: String(c.kept === undefined ? c.samples : c.kept) }),
               el('td', { class: 'num', text: c.intercept.toFixed(2) }),
               el('td', { class: 'num', text: c.slope.toFixed(2) }),
-              el('td', { class: 'num', text: 'x' + Math.min(m.multiple_cap, Math.max(m.multiple_floor, Math.exp(c.intercept + c.slope * Math.log(1e8)))).toFixed(2) })
+              el('td', { class: 'num', text: 'x' + factor.toFixed(2) }),
+              el('td', { class: 'num', text: 'x' + Math.min(m.multiple_cap, Math.max(m.multiple_floor, Math.exp(c.intercept + c.slope * Math.log(1e8)) * factor)).toFixed(2) })
             );
           }))
         )
@@ -410,7 +413,7 @@
     }
     if (v) {
       panel.appendChild(el('h2', { text: 'Blind test: does the curve predict traded tokens?' }));
-      panel.appendChild(el('p', { text: 'A 5-fold blind test: the traded protocols are dealt by slug order into five folds, each fold is held out in turn, and the curves are fitted on the other 80% (per-category where the category holds ' + m.category_curve_min_n + '+ traded protocols, else the global curve). Every one of the ' + v.holdout_size + ' traded protocols is predicted exactly once, by a fit that never saw it. Median absolute log error ' + v.median_abs_log_error.toFixed(2) + ' (a typical prediction is off by a factor of about ' + Math.exp(v.median_abs_log_error).toFixed(1) + 'x), median absolute percentage error ' + Math.round(v.median_abs_pct_error * 100) + '%, ' + Math.round(v.within_2x * 100) + '% of predictions within 2x and ' + Math.round(v.within_3x * 100) + '% within 3x. The naive baseline — one global median of x' + cal.global_median.toFixed(2) + ' for every protocol — scores ' + v.baseline_median_abs_log_error.toFixed(2) + ' median log error and ' + Math.round(v.baseline_within_2x * 100) + '% within 2x, so the curves add real signal. The median log ratio of ' + v.median_log_ratio.toFixed(2) + ' says the curves under-predict a typical traded protocol by about ' + Math.round((1 - Math.exp(v.median_log_ratio)) * 100) + '% — stated here rather than corrected away, because a correction fitted on the same data would leak the test.' }));
+      panel.appendChild(el('p', { text: 'A 5-fold blind test: the traded protocols are dealt by slug order into five folds, each fold is held out in turn, and the trimmed curves are fitted on the other 80% (per-category where the category holds ' + m.category_curve_min_n + '+ traded protocols, else the global curve), with the category-total correction applied. Every one of the ' + v.holdout_size + ' traded protocols is predicted exactly once, by a fit that never saw it. Median absolute log error ' + v.median_abs_log_error.toFixed(2) + ' (a typical prediction is off by a factor of about ' + Math.exp(v.median_abs_log_error).toFixed(1) + 'x), median absolute percentage error ' + Math.round(v.median_abs_pct_error * 100) + '%, ' + Math.round(v.within_2x * 100) + '% of predictions within 2x and ' + Math.round(v.within_3x * 100) + '% within 3x. The naive baseline — one global median of x' + cal.global_median.toFixed(2) + ' for every protocol — scores ' + v.baseline_median_abs_log_error.toFixed(2) + ' median log error and ' + Math.round(v.baseline_within_2x * 100) + '% within 2x, so the curves add real signal. The median log ratio of ' + v.median_log_ratio.toFixed(2) + ' says the curves under-predict a typical traded protocol by about ' + Math.round((1 - Math.exp(v.median_log_ratio)) * 100) + '% — stated here rather than corrected away, because a correction fitted on the same data would leak the test.' }));
       panel.appendChild(el('p', { text: 'Each row also carries a rank range: the 90% central band of its rank over ' + (DATA.refits || 200) + ' bootstrap refits of the curves. The band widens down the board, where implied values crowd together — and wherever a row\u2019s value rests on a thinly sampled category curve, the band widens there too. A wide band is the model saying it is unsure, not a second ranking.' }));
     }
     var wf = DATA.walk_forward || null;
@@ -418,10 +421,10 @@
       var newest = wf.windows.slice(-2).map(function (w) { return w.global_median_abs_log_error; });
       var older = wf.windows.slice(0, 2).map(function (w) { return w.global_median_abs_log_error; });
       panel.appendChild(el('h2', { text: 'Walk-forward test: does the curve hold forward in time?' }));
-      panel.appendChild(el('p', { text: 'The 5-fold test shuffles time away. The walk-forward test keeps it: the ' + wf.dated_protocols + ' traded protocols with a listing date are ordered by that date, and at four expanding cutoffs the curves are fitted on the older protocols and tested on the newer ones — ' + wf.test_rows + ' test rows in all. The per-category curve beats the global curve where it counts, on the newer listings: pooled median absolute log error ' + wf.pooled_per_category_median_abs_log_error.toFixed(2) + ' against ' + wf.pooled_global_median_abs_log_error.toFixed(2) + ' for the global curve, with ' + Math.round(wf.pooled_per_category_within_2x * 100) + '% within 2x against ' + Math.round(wf.pooled_global_within_2x * 100) + '% — the same share, but closer on the typical protocol.' }));
+      panel.appendChild(el('p', { text: 'The 5-fold test shuffles time away. The walk-forward test keeps it: the ' + wf.dated_protocols + ' traded protocols with a listing date are ordered by that date, and at four expanding cutoffs the curves are fitted on the older protocols and tested on the newer ones — ' + wf.test_rows + ' test rows in all. The radar-5 model — trimmed per-category curves plus the category-total correction — beats both older models where it counts, on the newer listings: pooled median absolute log error ' + wf.pooled_model_median_abs_log_error.toFixed(2) + ' against ' + wf.pooled_per_category_median_abs_log_error.toFixed(2) + ' for the untrimmed per-category curves and ' + wf.pooled_global_median_abs_log_error.toFixed(2) + ' for the global curve. The typical prediction is closer, but the tail is a little heavier: ' + Math.round(wf.pooled_model_within_2x * 100) + '% of predictions land within 2x, against ' + Math.round(wf.pooled_per_category_within_2x * 100) + '% and ' + Math.round(wf.pooled_global_within_2x * 100) + '% for the older models — the trimmed curves are sharper where they are right and no closer where they are wrong.' }));
       panel.appendChild(el('div', { class: 'table-wrap' },
         el('table', { class: 'calib' },
-          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Cutoff' }), el('th', { scope: 'col', text: 'Train' }), el('th', { scope: 'col', text: 'Test' }), el('th', { scope: 'col', text: 'Global err' }), el('th', { scope: 'col', text: 'Per-cat err' }), el('th', { scope: 'col', text: 'Global ≤2x' }), el('th', { scope: 'col', text: 'Per-cat ≤2x' }))),
+          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Cutoff' }), el('th', { scope: 'col', text: 'Train' }), el('th', { scope: 'col', text: 'Test' }), el('th', { scope: 'col', text: 'Global err' }), el('th', { scope: 'col', text: 'Per-cat err' }), el('th', { scope: 'col', text: 'Radar-5 err' }), el('th', { scope: 'col', text: 'Global ≤2x' }), el('th', { scope: 'col', text: 'Per-cat ≤2x' }), el('th', { scope: 'col', text: 'Radar-5 ≤2x' }))),
           el('tbody', null, wf.windows.map(function (w) {
             return el('tr', null,
               el('td', { text: w.cutoff + ' (to ' + (w.train_to || 'n/a') + ')' }),
@@ -429,8 +432,10 @@
               el('td', { class: 'num', text: String(w.test_size) }),
               el('td', { class: 'num', text: w.global_median_abs_log_error.toFixed(2) }),
               el('td', { class: 'num', text: w.per_category_median_abs_log_error.toFixed(2) }),
+              el('td', { class: 'num', text: w.model_median_abs_log_error.toFixed(2) }),
               el('td', { class: 'num', text: Math.round(w.global_within_2x * 100) + '%' }),
-              el('td', { class: 'num', text: Math.round(w.per_category_within_2x * 100) + '%' })
+              el('td', { class: 'num', text: Math.round(w.per_category_within_2x * 100) + '%' }),
+              el('td', { class: 'num', text: Math.round(w.model_within_2x * 100) + '%' })
             );
           }).concat([el('tr', null,
             el('td', { text: 'Pooled' }),
@@ -438,12 +443,35 @@
             el('td', { class: 'num', text: String(wf.test_rows) }),
             el('td', { class: 'num', text: wf.pooled_global_median_abs_log_error.toFixed(2) }),
             el('td', { class: 'num', text: wf.pooled_per_category_median_abs_log_error.toFixed(2) }),
+            el('td', { class: 'num', text: wf.pooled_model_median_abs_log_error.toFixed(2) }),
             el('td', { class: 'num', text: Math.round(wf.pooled_global_within_2x * 100) + '%' }),
-            el('td', { class: 'num', text: Math.round(wf.pooled_per_category_within_2x * 100) + '%' })
+            el('td', { class: 'num', text: Math.round(wf.pooled_per_category_within_2x * 100) + '%' }),
+            el('td', { class: 'num', text: Math.round(wf.pooled_model_within_2x * 100) + '%' })
           )]))
         )
       ));
-      panel.appendChild(el('p', { text: 'Regime drift is real: the newest cohorts are the hardest to price — on the ' + wf.windows[2].cutoff + ' and ' + wf.windows[3].cutoff + ' windows the global curve errs ' + Math.min.apply(null, newest).toFixed(2) + '–' + Math.max.apply(null, newest).toFixed(2) + ', against ' + Math.min.apply(null, older).toFixed(2) + '–' + Math.max.apply(null, older).toFixed(2) + ' on the older windows — and the per-category curve only partly closes the gap. A model fitted on yesterday\u2019s market should be read with that in mind.' }));
+      panel.appendChild(el('p', { text: 'Regime drift is real: the newest cohorts are the hardest to price — on the ' + wf.windows[2].cutoff + ' and ' + wf.windows[3].cutoff + ' windows the global curve errs ' + Math.min.apply(null, newest).toFixed(2) + '–' + Math.max.apply(null, newest).toFixed(2) + ', against ' + Math.min.apply(null, older).toFixed(2) + '–' + Math.max.apply(null, older).toFixed(2) + ' on the older windows — and the radar-5 model only partly closes the gap. A model fitted on yesterday\u2019s market should be read with that in mind.' }));
+      var st = DATA.walk_forward_stability || null;
+      if (st && st.windows) {
+        var wins = st.windows.filter(function (w) { return w.model_median_abs_log_error < w.per_category_median_abs_log_error; }).length;
+        var losses = st.windows.filter(function (w) { return w.model_median_abs_log_error >= w.per_category_median_abs_log_error; }).map(function (w) { return w.cutoff; });
+        panel.appendChild(el('h2', { text: 'Stability: does the radar-5 model win across eras?' }));
+        panel.appendChild(el('p', { text: 'The four-cut test above could flatter one lucky window, so the same test is run again at seven cutoffs (50/55/60/65/70/75/80% of the range). The radar-5 model wins ' + wins + ' of ' + st.windows.length + ' windows against the untrimmed per-category curves, losing only the ' + losses.join(' and ') + ' cuts — the pooled edge over the older model is small (' + st.pooled_model_median_abs_log_error.toFixed(2) + ' against ' + st.pooled_per_category_median_abs_log_error.toFixed(2) + ' on this overlapping set, not the headline pooled number) and within the noise of a single cut, so the win is a consistent edge across eras rather than a proven superiority.' }));
+        panel.appendChild(el('div', { class: 'table-wrap' },
+          el('table', { class: 'calib' },
+            el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Cutoff' }), el('th', { scope: 'col', text: 'Train' }), el('th', { scope: 'col', text: 'Test' }), el('th', { scope: 'col', text: 'Per-cat err' }), el('th', { scope: 'col', text: 'Radar-5 err' }))),
+            el('tbody', null, st.windows.map(function (w) {
+              return el('tr', null,
+                el('td', { text: w.cutoff + ' (to ' + (w.train_to || 'n/a') + ')' }),
+                el('td', { class: 'num', text: String(w.train_size) }),
+                el('td', { class: 'num', text: String(w.test_size) }),
+                el('td', { class: 'num', text: w.per_category_median_abs_log_error.toFixed(2) }),
+                el('td', { class: 'num', text: w.model_median_abs_log_error.toFixed(2) })
+              );
+            }))
+          )
+        ));
+      }
     }
     panel.appendChild(el('h2', { text: 'Category medians, for comparison' }));
     panel.appendChild(el('p', { text: 'The ranking does not use these: they are what an earlier median model would have said, shown so a reader can see why the curve replaced them. On the same 5-fold blind test the category medians scored 1.60 median log error, barely better than the 1.61 global-median baseline, because FDV/TVL varies so widely inside a category. Each median is shrunk toward the global median (weight ' + m.shrink_weight + ') and capped at ' + m.thin_cap_x_global + 'x it.' }));
